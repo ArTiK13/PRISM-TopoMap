@@ -177,6 +177,7 @@ class SalsaNextInference:
         img_means = np.array(self.sensor_cfg['img_means'])[:, np.newaxis, np.newaxis]
         img_stds = np.array(self.sensor_cfg['img_stds'])[:, np.newaxis, np.newaxis]
         range_image = (range_image - img_means) / (img_stds + 1e-8)
+        range_image *= proj_mask[np.newaxis, :, :].astype(np.float32)
 
         t1 = time()
         if self.verbose:
@@ -191,7 +192,8 @@ class SalsaNextInference:
             output = output.squeeze(0)  # CHW
 
             # Get predictions
-            probs = F.softmax(output, dim=0)  # Class probabilities
+            # SalsaNext.forward already returns class probabilities.
+            probs = output
             preds_2d = torch.argmax(probs, dim=0)  # HxW
 
         t2 = time()
