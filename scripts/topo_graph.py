@@ -13,7 +13,7 @@ from skimage.io import imread, imsave
 from opr.pipelines.registration import PointcloudRegistrationPipeline, RansacGlobalRegistrationPipeline, Feature2DGlobalRegistrationPipeline
 from opr.datasets.augmentations import DefaultHM3DImageTransform
 from local_grid import load_local_grid, load_legacy_grid_png
-from utils import get_rel_pose
+from utils import get_rel_pose, normalize, apply_pose_shift
 from memory_profiler import profile
 
 class TopologicalGraph():
@@ -33,6 +33,12 @@ class TopologicalGraph():
         self.grid_radius = grid_radius
         self.max_grid_range = max_grid_range
         self.device = torch.device('cuda:0')
+        self.metric_consistent_tracking = False
+        self.metric_edge_max_residual = 2.0
+        self.metric_edge_max_yaw = np.deg2rad(10.0)
+        self.metric_edge_max_distance = None
+        self.metric_edge_reject_count = 0
+        self.metric_edge_accept_count = 0
 
     def normalize(self, angle):
         while angle < -np.pi:
@@ -126,17 +132,68 @@ class TopologicalGraph():
         y_inv = x * np.sin(theta) - y * np.cos(theta)
         theta_inv = -theta
         return [x_inv, y_inv, theta_inv]
+
+    def global_relative_pose(self, i, j):
+        """Return vertex j in vertex i coordinates from their global poses."""
+        return get_rel_pose(*self.vertices[i]['pose_for_visualization'],
+                            *self.vertices[j]['pose_for_visualization'])
+
+    def metric_edge_status(self, i, j, edge_pose):
+        """Validate an edge against immutable map vertex poses.
+
+        Returns (valid, canonical_pose, position_residual, yaw_residual,
+        global_distance). The canonical pose is used after validation so small
+        stored edge noise cannot accumulate over a sequence of transitions.
+        """
+        expected = self.global_relative_pose(i, j)
+        pos_residual = float(np.hypot(edge_pose[0] - expected[0],
+                                      edge_pose[1] - expected[1]))
+        yaw_residual = abs(normalize(float(edge_pose[2] - expected[2])))
+        pi = self.vertices[i]['pose_for_visualization']
+        pj = self.vertices[j]['pose_for_visualization']
+        global_distance = float(np.hypot(pj[0] - pi[0], pj[1] - pi[1]))
+        distance_limit = self.metric_edge_max_distance
+        valid = (pos_residual <= self.metric_edge_max_residual and
+                 yaw_residual <= self.metric_edge_max_yaw and
+                 (distance_limit is None or global_distance <= distance_limit))
+        return valid, expected, pos_residual, yaw_residual, global_distance
+
+    def edge_pose_for_tracking(self, i, j, edge_pose):
+        """Return trusted edge transform when metric tracking is enabled."""
+        if not self.metric_consistent_tracking:
+            return edge_pose
+        valid, expected, pos_residual, yaw_residual, global_distance = \
+            self.metric_edge_status(i, j, edge_pose)
+        if valid:
+            self.metric_edge_accept_count += 1
+            return expected
+        self.metric_edge_reject_count += 1
+        print('Reject metric-inconsistent edge {}->{}: xy={:.3f}m yaw={:.2f}deg global={:.3f}m'.format(
+            i, j, pos_residual, np.rad2deg(yaw_residual), global_distance))
+        return None
     
     def add_edge(self, i, j, x, y, theta):
         if i == j:
-            return
+            return False
         if j in [x[0] for x in self.adj_lists[i]]:
-            return
+            return False
+        edge_pose = [float(x), float(y), float(theta)]
+        if self.metric_consistent_tracking:
+            valid, _, pos_residual, yaw_residual, global_distance = \
+                self.metric_edge_status(i, j, edge_pose)
+            if not valid:
+                self.metric_edge_reject_count += 1
+                print('Reject new metric-inconsistent edge {}->{}: xy={:.3f}m yaw={:.2f}deg global={:.3f}m'.format(
+                    i, j, pos_residual, np.rad2deg(yaw_residual), global_distance))
+                return False
+            self.metric_edge_accept_count += 1
+            edge_pose = self.global_relative_pose(i, j)
         xi, yi, _ = self.vertices[i]['pose_for_visualization']
         xj, yj, _ = self.vertices[j]['pose_for_visualization']
-        print('\nAdd edge from ({}, {}) to ({}, {}) with rel pose ({}, {}, {})\n'.format(xi, yi, xj, yj, x, y, theta))
-        self.adj_lists[i].append((int(j), [x, y, theta]))
-        self.adj_lists[j].append((int(i), self.inverse_transform(x, y, theta)))
+        print('\nAdd edge from ({}, {}) to ({}, {}) with rel pose ({}, {}, {})\n'.format(xi, yi, xj, yj, *edge_pose))
+        self.adj_lists[i].append((int(j), edge_pose))
+        self.adj_lists[j].append((int(i), self.inverse_transform(*edge_pose)))
+        return True
 
     def get_vertex(self, vertex_id):
         return self.vertices[vertex_id]
@@ -183,7 +240,10 @@ class TopologicalGraph():
                 continue
             # For each neighbour of current node
             for neighbour, pose in self.adj_lists[current_node]:
-                weight = np.sqrt(pose[0] ** 2 + pose[1] ** 2)
+                tracked_pose = self.edge_pose_for_tracking(current_node, neighbour, pose)
+                if tracked_pose is None:
+                    continue
+                weight = np.sqrt(tracked_pose[0] ** 2 + tracked_pose[1] ** 2)
                 # Calculate tentative distance to neighbour through current node
                 tentative_distance = current_distance + weight
                 # Update distance and previous node if tentative distance is better than current distance

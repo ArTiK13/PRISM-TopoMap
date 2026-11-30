@@ -78,14 +78,16 @@ class Localizer():
         np.savetxt(os.path.join(save_dir, 'reg_test_ids.txt'), np.array(reg_test_ids).astype(int))
 
     def update_current_state(self, global_pose_for_visualization, cur_cloud, cur_desc, cur_grid, timestamp):
-        self.mutex.acquire()
-        print('Update current state')
-        self.global_pose_for_visualization = global_pose_for_visualization
-        self.descriptor = cur_desc
-        self.grid = cur_grid
-        self.cloud = cur_cloud
-        self.stamp = timestamp
-        self.mutex.release()
+        with self.mutex:
+            owned_pose = deepcopy(global_pose_for_visualization)
+            owned_descriptor = None if cur_desc is None else cur_desc.copy()
+            owned_grid = None if cur_grid is None else cur_grid.copy()
+            owned_cloud = None if cur_cloud is None else cur_cloud.copy()
+            self.global_pose_for_visualization = owned_pose
+            self.descriptor = owned_descriptor
+            self.grid = owned_grid
+            self.cloud = owned_cloud
+            self.stamp = timestamp
 
     def write_localized_state(self, vertex_ids_matched, rel_poses, vertex_ids_pr_unmatched, start_global_pose, start_stamp):
         self.mutex.acquire()

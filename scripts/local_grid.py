@@ -7,6 +7,30 @@ import cv2
 import os
 from skimage.io import imread, imsave
 
+
+def grid_sensor_contract_from_config(grid_config):
+    """Read optional sensor-to-grid geometry, retaining legacy defaults."""
+    grid_from_sensor = np.asarray(
+        grid_config.get('grid_from_sensor', np.eye(4)), dtype=np.float64)
+    min_sensor_range_m = float(grid_config.get('min_sensor_range_m', 0.0))
+    return grid_from_sensor, min_sensor_range_m
+
+
+def validate_loaded_grid_sensor_contracts(vertices, grid_from_sensor, min_sensor_range_m):
+    """Reject map grids built with a different sensor-frame/range contract."""
+    for vertex_id, vertex in enumerate(vertices):
+        grid = vertex.get('grid')
+        if grid is None:
+            continue
+        same_transform = np.allclose(
+            grid.grid_from_sensor, grid_from_sensor, rtol=0.0, atol=1e-8)
+        same_minimum = np.isclose(
+            grid.min_sensor_range_m, min_sensor_range_m, rtol=0.0, atol=1e-9)
+        if not (same_transform and same_minimum):
+            raise ValueError(
+                'Map vertex {} LocalGrid sensor contract does not match active config'.format(
+                    vertex_id))
+
 class LocalGrid:
     def __init__(self, 
                  resolution=0.1, 
@@ -17,7 +41,27 @@ class LocalGrid:
                  curbs_attenuation=0.99,
                  semantic_probability_threshold=0.3,
                  layer_names=['curbs', 'occupancy', 'height_map', 'density_map', 'density_map_cur'],
-                 save_dir=None):
+                 save_dir=None,
+                 grid_from_sensor=None,
+                 min_sensor_range_m=0.0):
+        if grid_from_sensor is None:
+            grid_from_sensor = np.eye(4, dtype=np.float64)
+        grid_from_sensor = np.asarray(grid_from_sensor, dtype=np.float64)
+        if grid_from_sensor.shape != (4, 4) or not np.isfinite(grid_from_sensor).all():
+            raise ValueError('grid_from_sensor must be a finite 4x4 homogeneous matrix')
+        if not np.allclose(grid_from_sensor[3], [0.0, 0.0, 0.0, 1.0], atol=1e-8):
+            raise ValueError('grid_from_sensor must have homogeneous last row [0, 0, 0, 1]')
+        rotation = grid_from_sensor[:3, :3]
+        if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6) or not np.isclose(
+                np.linalg.det(rotation), 1.0, atol=1e-6):
+            raise ValueError('grid_from_sensor rotation must be proper orthonormal')
+        min_sensor_range_m = float(min_sensor_range_m)
+        if not np.isfinite(min_sensor_range_m) or min_sensor_range_m < 0:
+            raise ValueError('min_sensor_range_m must be finite and nonnegative')
+        self.grid_from_sensor = grid_from_sensor.copy()
+        self.min_sensor_range_m = min_sensor_range_m
+        self._sensor_preprocessing_enabled = (
+            min_sensor_range_m > 0 or not np.array_equal(grid_from_sensor, np.eye(4)))
         self.resolution = resolution
         self.radius = radius
         self.max_range = max_range
@@ -50,7 +94,9 @@ class LocalGrid:
                               layer_names=self.layer_names,
                               obstacles_attenuation=self.obstacles_attenuation, curbs_attenuation=self.curbs_attenuation,
                               semantic_probability_threshold=self.semantic_probability_threshold,
-                              save_dir=self.save_dir)
+                              save_dir=self.save_dir,
+                              grid_from_sensor=self.grid_from_sensor,
+                              min_sensor_range_m=self.min_sensor_range_m)
         grid_copy.layers = {}
         for layer_name in self.layer_names:
             layer = self.layers[layer_name]
@@ -71,7 +117,8 @@ class LocalGrid:
             jj = center_point[1] + np.cos(angle) * np.arange(0, self.grid_size // 2)
             ii = ii.astype(int)
             jj = jj.astype(int)
-            good_ids = ((ii > 0) * (ii < self.grid_size) ** (jj > 0) * (jj < self.grid_size)).astype(bool)
+            good_ids = ((ii >= 0) & (ii < self.grid_size) &
+                        (jj >= 0) & (jj < self.grid_size))
             ii = ii[good_ids]
             jj = jj[good_ids]
             points_on_ray = self.layers['occupancy'][ii, jj]
@@ -85,7 +132,12 @@ class LocalGrid:
     def update_from_cloud_and_transform(self, points_xyz, 
                                         x=0, y=0, theta=0):
         self.transform(x, y, theta)
-        index = np.isnan(points_xyz).any(axis=1)
+        points_xyz = np.asarray(points_xyz)
+        if self._sensor_preprocessing_enabled:
+            points_xyz = self._prepare_sensor_points(points_xyz)
+            index = np.zeros(points_xyz.shape[0], dtype=bool)
+        else:
+            index = np.isnan(points_xyz).any(axis=1)
         points_xyz = np.delete(points_xyz, index, axis=0)
         points_xyz = points_xyz[(points_xyz[:, 0] > -self.max_range) * (points_xyz[:, 0] < self.max_range) * \
                                 (points_xyz[:, 1] > -self.max_range) * (points_xyz[:, 1] < self.max_range)]
@@ -104,7 +156,13 @@ class LocalGrid:
         # Fill occupancy layer
         self.layers['occupancy'] = np.zeros((self.grid_size, self.grid_size), dtype=np.uint8)
         self.layers['occupancy'][points_ij_all[:, 0], points_ij_all[:, 1]] = 1
-        self.raycast_grid()
+        raycast_center = None
+        if self._sensor_preprocessing_enabled:
+            grid_radius = int(self.radius / self.resolution)
+            sensor_xy = self.grid_from_sensor[:2, 3]
+            raycast_center = tuple(
+                (np.round(sensor_xy / self.resolution).astype(int) + grid_radius).tolist())
+        self.raycast_grid(center_point=raycast_center)
         self.layers['occupancy'][points_ij_obstacles[:, 0], points_ij_obstacles[:, 1]] = 2
         # Fill density map
         if 'density_map' in self.layer_names:
@@ -129,7 +187,11 @@ class LocalGrid:
         n = min(points_xyz.shape[0], probabilities.shape[0])
         points_xyz = points_xyz[:n, :3]
         probabilities = probabilities[:n]
-        valid = ~np.isnan(points_xyz).any(axis=1)
+        if self._sensor_preprocessing_enabled:
+            points_xyz, probabilities = self._prepare_sensor_points(points_xyz, probabilities)
+            valid = np.ones(points_xyz.shape[0], dtype=bool)
+        else:
+            valid = ~np.isnan(points_xyz).any(axis=1)
         points_xyz = points_xyz[valid]
         probabilities = probabilities[valid]
         in_range = ((points_xyz[:, 0] > -self.max_range) * (points_xyz[:, 0] < self.max_range) *
@@ -162,8 +224,30 @@ class LocalGrid:
             semantic.append(pts)
         self.layers['semantic'] = semantic
 
+    def _prepare_sensor_points(self, points_xyz, probabilities=None):
+        """Filter in sensor coordinates, then transform xyz into the grid base frame."""
+        points_xyz = np.asarray(points_xyz, dtype=np.float64)
+        xyz = points_xyz[:, :3]
+        valid = np.isfinite(xyz).all(axis=1)
+        valid &= np.linalg.norm(np.where(np.isfinite(xyz), xyz, 0.0), axis=1) > 0.0
+        valid &= np.linalg.norm(np.where(np.isfinite(xyz), xyz, 0.0), axis=1) >= self.min_sensor_range_m
+        points_xyz = points_xyz[valid].copy()
+        if probabilities is not None:
+            probabilities = np.asarray(probabilities)[:len(valid)][valid]
+        if points_xyz.shape[0] > 0:
+            xyz_base = (self.grid_from_sensor[:3, :3] @ points_xyz[:, :3].T).T + self.grid_from_sensor[:3, 3]
+            points_xyz[:, :3] = xyz_base
+        if probabilities is None:
+            return points_xyz
+        return points_xyz, probabilities
+
     def update_curbs_from_cloud(self, points_xyz):
-        index = np.isnan(points_xyz).any(axis=1)
+        points_xyz = np.asarray(points_xyz)
+        if self._sensor_preprocessing_enabled:
+            points_xyz = self._prepare_sensor_points(points_xyz)
+            index = np.zeros(points_xyz.shape[0], dtype=bool)
+        else:
+            index = np.isnan(points_xyz).any(axis=1)
         points_xyz = np.delete(points_xyz, index, axis=0)
         points_xyz = points_xyz[(points_xyz[:, 0] > -self.max_range) * (points_xyz[:, 0] < self.max_range) * \
                                 (points_xyz[:, 1] > -self.max_range) * (points_xyz[:, 1] < self.max_range)]
@@ -299,6 +383,8 @@ class LocalGrid:
             'obstacles_attenuation': self.obstacles_attenuation,
             'curbs_attenuation': self.curbs_attenuation,
             'semantic_probability_threshold': self.semantic_probability_threshold,
+            'grid_from_sensor': self.grid_from_sensor.tolist(),
+            'min_sensor_range_m': self.min_sensor_range_m,
         }
         fout = open(os.path.join(save_dir, 'metadata.yaml'), 'w')
         yaml.dump(metadata, fout, default_flow_style=False)
@@ -319,6 +405,8 @@ def load_local_grid(save_dir):
             obstacles_attenuation = metadata['obstacles_attenuation'],
             curbs_attenuation = metadata['curbs_attenuation'],
             semantic_probability_threshold=metadata.get('semantic_probability_threshold', 0.3),
+            grid_from_sensor=metadata.get('grid_from_sensor'),
+            min_sensor_range_m=metadata.get('min_sensor_range_m', 0.0),
         )
         for layer_name in metadata['layer_names']:
             if layer_name == 'semantic':

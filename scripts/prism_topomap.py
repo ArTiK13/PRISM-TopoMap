@@ -9,7 +9,8 @@ import torch
 from localization import Localizer
 from utils import *
 from topo_graph import TopologicalGraph
-from local_grid import LocalGrid
+from local_grid import (LocalGrid, grid_sensor_contract_from_config,
+                        validate_loaded_grid_sensor_contracts)
 from models import get_place_recognition_model, get_registration_model
 from salsanext_inference import SalsaNextInference
 from skimage.io import imsave
@@ -17,6 +18,12 @@ from threading import Lock
 from typing import Dict
 from torch import Tensor
 import MinkowskiEngine as ME
+from spatial_tracking_math import (rank_spatial_candidates,
+                                   registration_decision,
+                                   bounded_global_transition)
+from reference_rebase import (apply_reference_rebase, connected_component,
+                              select_reference)
+from raw3d_nonregression_gate import Raw3DNonRegressionGate
 
 class TopoSLAMModel():
     def __init__(self, config,
@@ -58,9 +65,12 @@ class TopoSLAMModel():
                                   floor_height=self.floor_height, ceil_height=self.ceil_height,
                                   semantic_probability_threshold=self.semantic_probability_threshold,
                                   layer_names=layer_names,
-                                  save_dir=self.path_to_save_iou_results)
+                                  save_dir=self.path_to_save_iou_results,
+                                  grid_from_sensor=self.grid_from_sensor,
+                                  min_sensor_range_m=self.min_sensor_range_m)
         self.cur_cloud = None
         self.rel_poses_stamped = []
+        self.last_current_vertex_correction_stamp = None
         self.rel_pose_of_vcur = None
         self.rel_pose_vcur_to_loc = None
         self.found_loop_closure = False
@@ -75,9 +85,20 @@ class TopoSLAMModel():
                                       grid_resolution=self.grid_resolution,
                                       grid_radius=self.grid_radius,
                                       max_grid_range=self.max_grid_range)
+        self.graph.metric_consistent_tracking = self.metric_consistent_tracking
+        self.graph.metric_edge_max_residual = self.metric_edge_max_residual
+        self.graph.metric_edge_max_yaw = self.metric_edge_max_yaw
+        self.graph.metric_edge_max_distance = (
+            self.metric_edge_max_global_distance_factor * self.max_edge_length)
+        self._reference_rebase_cache_key = None
+        self._reference_rebase_cache_edges = None
+        self._reference_rebase_cache_adjacency = None
+        self._reference_rebase_cache_degree = None
         if self.path_to_load_graph is not None:
             print('Loading graph from {}'.format(self.path_to_load_graph))
             self.graph.load_from_json(self.path_to_load_graph)
+            validate_loaded_grid_sensor_contracts(
+                self.graph.vertices, self.grid_from_sensor, self.min_sensor_range_m)
             print('Done!')
             # print('Grid max of graph vertex 0:', self.graph.vertices[0]['grid'].grid.max())
         print('Loading SalsaNext semantic model...')
@@ -105,6 +126,31 @@ class TopoSLAMModel():
         self.mutex = Lock()
         self.diag_log_path = rospy.get_param('~diag_log_path', '/tmp/prism_topomap_diag.log')
         self._diag_file = open(self.diag_log_path, 'w')
+        self.raw3d_gate = Raw3DNonRegressionGate(
+            self.raw3d_guard_config, range(len(self.graph.vertices)),
+            logger=self.log_raw3d_diag)
+        self.metric_registration3d_tracker = None
+        self._metric3d_prev_odom_xyyaw = None
+        self._metric3d_seeded = False
+        if self.metric_registration3d_enabled:
+            if self.start_location is None:
+                raise ValueError('metric_registration3d requires a seeded topomap.start_location')
+            if int(self.start_location) < 0 or int(self.start_location) >= len(self.graph.vertices):
+                raise ValueError('metric_registration3d start_location is outside the loaded graph')
+            from reference_atlas3d import ReferenceAtlas
+            from metric_registration3d import MetricRegistration3D
+            atlas = ReferenceAtlas(self.metric3d_atlas_path, self.metric3d_cloud_dir)
+            trajectory_path = self.metric3d_trajectory_path
+            if trajectory_path is None and self.path_to_save_logs is not None:
+                trajectory_path = os.path.join(self.path_to_save_logs,
+                                               'metric_registration3d.tum')
+            self.metric_registration3d_tracker = MetricRegistration3D(
+                atlas=atlas, T_B_L=self.grid_from_sensor,
+                initial_T_W_B=self.metric3d_initial_pose,
+                logger=self.log_metric3d_diag,
+                trajectory_path=trajectory_path, fit_period_s=0.5,
+                ground_split_enabled=self.metric3d_ground_split_enabled,
+                stationary_guard_enabled=self.metric3d_stationary_guard_enabled)
         print('Initializing done!')
 
     def init_params_from_config(self, config):
@@ -117,6 +163,7 @@ class TopoSLAMModel():
             exit(1)
         if 'start_location' in topomap_config:
             self.start_location = topomap_config['start_location']
+            self.start_local_pose = None
             if 'start_local_pose' in topomap_config:
                 self.start_local_pose = topomap_config['start_local_pose']
         else:
@@ -127,6 +174,62 @@ class TopoSLAMModel():
         self.max_edge_length = topomap_config['max_edge_length']
         self.drift_coef = topomap_config['drift_coef']
         self.drift_coef_theta = topomap_config.get('drift_coef_theta', 0.01)
+        self.metric_consistent_tracking = bool(topomap_config.get('metric_consistent_tracking', False))
+        self.reference_rebase_enabled = bool(
+            topomap_config.get('reference_rebase_enabled', False))
+        self.reference_rebase_radius_m = float(
+            topomap_config.get('reference_rebase_radius_m', 25.0))
+        self.reference_rebase_hysteresis_m = float(
+            topomap_config.get('reference_rebase_hysteresis_m', 2.0))
+        self.raw3d_guard_config = dict(topomap_config.get(
+            'raw3d_nonregression_guard', {'enabled': False}))
+        self.raw3d_guard_config.setdefault('enabled', False)
+        self.metric_edge_max_residual = float(topomap_config.get('metric_edge_max_residual_m', 2.0))
+        self.metric_edge_max_yaw = np.deg2rad(float(topomap_config.get('metric_edge_max_yaw_deg', 10.0)))
+        self.metric_edge_max_global_distance_factor = float(
+            topomap_config.get('metric_edge_max_global_distance_factor', 2.0))
+        self.metric_relocalization_max_correction = float(
+            topomap_config.get('metric_relocalization_max_correction_m', 2.0))
+        self.metric_relocalization_max_yaw = np.deg2rad(
+            float(topomap_config.get('metric_relocalization_max_yaw_deg', 5.0)))
+        self.synchronous_current_vertex_correction = bool(
+            topomap_config.get('synchronous_current_vertex_correction', False))
+        self.current_vertex_correction_interval_sec = float(
+            topomap_config.get('current_vertex_correction_interval_sec', 0.5))
+        self.metric_spatial_tracking = bool(topomap_config.get('metric_spatial_tracking', False))
+        self.spatial_tracking_interval_sec = float(
+            topomap_config.get('spatial_tracking_interval_sec', 0.5))
+        # Keep spatial relocalization independently bounded while preserving
+        # older configs: absent the new key, retain the shared legacy limit.
+        self.spatial_tracking_max_correction = float(
+            topomap_config.get('spatial_tracking_max_correction_m',
+                               self.metric_relocalization_max_correction))
+        self.spatial_tracking_radius_m = float(topomap_config.get('spatial_tracking_radius_m', 25.0))
+        self.spatial_tracking_top_k = int(topomap_config.get('spatial_tracking_top_k', 3))
+        self.spatial_tracking_hysteresis_m = float(
+            topomap_config.get('spatial_tracking_hysteresis_m', 2.0))
+        self.spatial_tracking_min_iou = float(topomap_config.get('spatial_tracking_min_iou', 0.3))
+        self.spatial_tracking_iou_tolerance = float(
+            topomap_config.get('spatial_tracking_iou_tolerance', 0.02))
+        self.last_spatial_tracking_stamp = None
+        metric3d = dict(topomap_config.get('metric_registration3d', {}))
+        metric3d.setdefault('enabled', False)
+        self.metric_registration3d_enabled = bool(metric3d['enabled'])
+        self.metric3d_ground_split_enabled = bool(metric3d.get('ground_split_enabled', False))
+        self.metric3d_stationary_guard_enabled = bool(
+            metric3d.get('stationary_guard_enabled', False))
+        self.metric3d_atlas_path = metric3d.get('atlas_path')
+        self.metric3d_cloud_dir = metric3d.get('cloud_dir')
+        self.metric3d_trajectory_path = metric3d.get('trajectory_path')
+        self.metric3d_initial_pose = metric3d.get('initial_T_W_B')
+        if self.metric_registration3d_enabled:
+            if self.mode != 'localization':
+                raise ValueError('metric_registration3d is supported only in localization mode')
+            if not self.metric3d_atlas_path or not self.metric3d_cloud_dir:
+                raise ValueError('metric_registration3d requires atlas_path and cloud_dir')
+            self.metric3d_initial_pose = np.asarray(self.metric3d_initial_pose, dtype=np.float64)
+            if self.metric3d_initial_pose.shape != (4, 4):
+                raise ValueError('metric_registration3d.initial_T_W_B must be a 4x4 matrix')
         # Input
         pointcloud_config = config['input']['pointcloud']
         self.floor_height = pointcloud_config['floor_height']
@@ -142,6 +245,19 @@ class TopoSLAMModel():
         self.grid_radius = grid_config['radius']
         self.max_grid_range = grid_config['max_range']
         self.semantic_probability_threshold = grid_config.get('semantic_probability_threshold', 0.3)
+        (self.grid_from_sensor,
+         self.min_sensor_range_m) = grid_sensor_contract_from_config(grid_config)
+        if self.raw3d_guard_config['enabled']:
+            if not self.raw3d_guard_config.get('reference_cloud_dir'):
+                raise ValueError('raw3d_nonregression_guard.reference_cloud_dir is required when enabled')
+            self.raw3d_guard_config.update({
+                'grid_from_sensor': self.grid_from_sensor.tolist(),
+                'min_sensor_range_m': float(self.min_sensor_range_m),
+                'max_range_m': float(self.max_grid_range),
+                'floor_height_m': float(self.floor_height),
+                'ceiling_height_m': float(self.ceil_height),
+                'voxel_size_m': float(self.grid_resolution),
+            })
         # Registration
         registration_config = config['scan_matching']
         registration_config['voxel_downsample_size'] = grid_config['resolution']
@@ -172,6 +288,9 @@ class TopoSLAMModel():
             parts.append(f'rel_pose=({self.rel_pose_of_vcur[0]:.2f},{self.rel_pose_of_vcur[1]:.2f},{self.rel_pose_of_vcur[2]:.2f})')
         parts.append(f'iou={self.cur_iou:.3f}')
         parts.append(f'matched={self.matched}')
+        if self.metric_consistent_tracking:
+            parts.append('metric_edges={}/{}'.format(
+                self.graph.metric_edge_accept_count, self.graph.metric_edge_reject_count))
         for k, v in kwargs.items():
             parts.append(f'{k}={v}')
         line = ' '.join(parts)
@@ -179,10 +298,159 @@ class TopoSLAMModel():
         self._diag_file.write(line + '\n')
         self._diag_file.flush()
 
+    def log_raw3d_diag(self, event, **kwargs):
+        if self.current_stamp is not None:
+            self.log_diag(event, **kwargs)
+            return
+        line = 't=NA event={} vertex={} {}'.format(
+            event, self.last_vertex_id,
+            ' '.join('{}={}'.format(k, v) for k, v in kwargs.items()))
+        print('[DIAG] ' + line)
+        self._diag_file.write(line + '\n')
+        self._diag_file.flush()
+
     def get_estimated_pose(self):
         if self.last_vertex is None or self.rel_pose_of_vcur is None:
             return None
         return apply_pose_shift(self.last_vertex['pose_for_visualization'], *self.rel_pose_of_vcur)
+
+    def log_metric3d_diag(self, event, **kwargs):
+        self.log_diag(event, **kwargs)
+
+    def _update_metric_registration3d(self, global_pose_for_visualization,
+                                      cur_odom_pose, img_front, img_back,
+                                      cur_cloud, cur_curbs):
+        """Run seeded SIWO propagation and the opt-in full-3D atlas tracker."""
+        start_time = time.time()
+        cur_odom_pose = [float(v) for v in cur_odom_pose]
+        if self._metric3d_prev_odom_xyyaw is None:
+            motion = [0.0, 0.0, 0.0]
+        else:
+            motion = get_rel_pose(*self._metric3d_prev_odom_xyyaw, *cur_odom_pose)
+
+        # The configured graph seed is required for bookkeeping and display;
+        # the metric pose comes only from the explicit SIWO-to-map seed.
+        self.global_pose_for_visualization = global_pose_for_visualization
+        if self.last_vertex is None:
+            self.init_localization()
+            if self.last_vertex is None:
+                raise RuntimeError('metric_registration3d could not initialize the configured graph seed')
+            self.matched = True
+
+        self.process_observations(img_front, img_back, cur_cloud, cur_curbs,
+                                  motion[0], motion[1], motion[2])
+        self.odom_pose = cur_odom_pose
+        self._metric3d_prev_odom_xyyaw = cur_odom_pose
+        self._metric3d_seeded = True
+        pose, result = self.metric_registration3d_tracker.update(
+            cur_cloud, cur_odom_pose, self.current_stamp)
+
+        reference = self.last_vertex['pose_for_visualization']
+        yaw = Rotation.from_matrix(pose[:3, :3]).as_euler('xyz')[2]
+        self.rel_pose_of_vcur = get_rel_pose(
+            float(reference[0]), float(reference[1]), float(reference[2]),
+            float(pose[0, 3]), float(pose[1, 3]), float(yaw))
+        self.rel_pose_vcur_to_loc = list(self.rel_pose_of_vcur)
+        self.rel_poses_stamped = [[self.current_stamp] + list(self.rel_pose_of_vcur)]
+        self.localization_results = self.localizer.get_localized_state()
+        self.log_pose_error()
+        self.log_diag('metric3d_pose', accepted=result.get('accepted', False),
+                      status=result.get('status'), target_vertex_ids=result.get('target_vertex_ids'),
+                      fit_walltime_s=result.get('fit_walltime_s'),
+                      update_walltime_s=result.get('update_walltime_s'),
+                      rank=(result.get('information') or {}).get('rank'),
+                      xy=(float(pose[0, 3]), float(pose[1, 3]), float(pose[2, 3])),
+                      yaw_deg=float(np.rad2deg(yaw)))
+        print('Metric3D SIWO update done at {} seconds'.format(time.time() - start_time))
+
+    def maybe_rebase_reference(self):
+        """Re-express localization state in a nearer validated map frame.
+
+        This is frame bookkeeping only: it does not consume GT, set a match,
+        or replace the ordinary matcher that runs later in update().
+        """
+        if (not self.reference_rebase_enabled or self.mode != 'localization' or
+                not self.metric_consistent_tracking or self.last_vertex_id is None or
+                self.rel_pose_of_vcur is None):
+            return False
+        graph = self.graph
+        n_vertices = len(graph.vertices)
+        cache_key = (id(graph), n_vertices, len(graph.adj_lists))
+        if cache_key != self._reference_rebase_cache_key:
+            # Localization maps are immutable for the model lifetime; cache
+            # metric-valid connectivity by graph identity and size.
+            if len(graph.adj_lists) != n_vertices:
+                return False
+            adjacency = [set() for _ in range(n_vertices)]
+            valid_edges = set()
+            for source_id, links in enumerate(graph.adj_lists):
+                source_pose = graph.vertices[source_id].get('pose_for_visualization')
+                if (source_pose is None or len(source_pose) != 3 or
+                        not all(np.isfinite(float(v)) for v in source_pose)):
+                    continue
+                for target_id, edge_pose in links:
+                    if (target_id < 0 or target_id >= n_vertices or source_id == target_id):
+                        continue
+                    target_pose = graph.vertices[target_id].get('pose_for_visualization')
+                    if (target_pose is None or len(target_pose) != 3 or
+                            not all(np.isfinite(float(v)) for v in target_pose) or
+                            edge_pose is None or len(edge_pose) != 3 or
+                            not all(np.isfinite(float(v)) for v in edge_pose)):
+                        continue
+                    try:
+                        valid = bool(graph.metric_edge_status(
+                            source_id, target_id, edge_pose)[0])
+                    except (IndexError, TypeError, ValueError, OverflowError):
+                        valid = False
+                    if valid:
+                        pair = (min(source_id, target_id), max(source_id, target_id))
+                        valid_edges.add(pair)
+                        adjacency[source_id].add(target_id)
+                        adjacency[target_id].add(source_id)
+            edges = sorted(valid_edges)
+            degrees = [len(neighbors) for neighbors in adjacency]
+            self._reference_rebase_cache_key = cache_key
+            self._reference_rebase_cache_edges = edges
+            self._reference_rebase_cache_adjacency = adjacency
+            self._reference_rebase_cache_degree = degrees
+
+        current_id = self.last_vertex_id
+        if current_id < 0 or current_id >= n_vertices:
+            return False
+        component = connected_component(current_id, self._reference_rebase_cache_edges)
+        current_pose_world = self.get_estimated_pose()
+        if (current_pose_world is None or len(current_pose_world) != 3 or
+                not all(np.isfinite(float(v)) for v in current_pose_world)):
+            return False
+        poses = {}
+        for vertex_id in component:
+            pose = graph.vertices[vertex_id].get('pose_for_visualization')
+            if (pose is not None and len(pose) == 3 and
+                    all(np.isfinite(float(v)) for v in pose)):
+                poses[vertex_id] = tuple(float(v) for v in pose)
+        degrees = {vertex_id: self._reference_rebase_cache_degree[vertex_id]
+                   for vertex_id in component}
+        new_id = select_reference(
+            candidate_ids=component,
+            validated_neighbor_ids=self._reference_rebase_cache_adjacency[current_id],
+            current_component_ids=component,
+            current_pose_world=current_pose_world,
+            current_reference_id=current_id,
+            poses=poses,
+            degree=degrees,
+            max_distance_m=self.reference_rebase_radius_m,
+            min_improvement_m=self.reference_rebase_hysteresis_m)
+        if new_id is None or new_id == current_id:
+            return False
+        old_to_new = graph.global_relative_pose(current_id, new_id)
+        return apply_reference_rebase(
+            self, new_id, graph.get_vertex(new_id), old_to_new,
+            apply_pose_shift=apply_pose_shift,
+            mode=self.mode,
+            enabled=self.reference_rebase_enabled,
+            world_pose_for=lambda vertex_id, rel: apply_pose_shift(
+                graph.get_vertex(vertex_id)['pose_for_visualization'], *rel),
+            diagnostic=lambda fields: self.log_diag('reference_rebase', **fields))
 
     def log_pose_error(self):
         """Log GT vs estimated pose using the scan-synced GT pose (correct timestamps)."""
@@ -366,10 +634,167 @@ class TopoSLAMModel():
         #print('Rel pose after localization:', rel_pose_after_localization)
         return rel_pose_after_localization
 
+    def apply_metric_pose_correction(self, correction):
+        """Left-compose one bounded map-frame correction into current/history."""
+        self.rel_pose_of_vcur = apply_pose_shift(correction, *self.rel_pose_of_vcur)
+        self.rel_poses_stamped = [
+            [pose[0]] + apply_pose_shift(correction, *pose[1:])
+            for pose in self.rel_poses_stamped
+        ]
+        if self.rel_pose_vcur_to_loc is not None:
+            self.rel_pose_vcur_to_loc = apply_pose_shift(correction, *self.rel_pose_vcur_to_loc)
+
+    def raw3d_nonregression_accept(self, vertex_id, predicted_pose, corrected_pose, path):
+        if self.mode != 'localization':
+            return True
+        return self.raw3d_gate.evaluate(
+            current_stamp=self.current_stamp, source_points=self.cur_cloud,
+            reference_vertex_id=vertex_id,
+            predicted_pose_at_current_stamp=predicted_pose,
+            corrected_pose_at_current_stamp=corrected_pose, path=path)
+
+    def correct_current_vertex_pose(self):
+        """Synchronously estimate a small residual against the active vertex."""
+        if self.last_vertex is None or self.rel_pose_of_vcur is None or self.cur_grid is None:
+            return False
+        if (self.last_current_vertex_correction_stamp is not None and
+                self.current_stamp - self.last_current_vertex_correction_stamp <
+                self.current_vertex_correction_interval_sec):
+            return False
+        self.last_current_vertex_correction_stamp = self.current_stamp
+        self.fill_semantic(self.cur_grid, self.cur_cloud)
+        aligned_grid = self.cur_grid.copy()
+        # LocalGrid.transform maps current-frame cells into the active vertex frame.
+        aligned_grid.transform(self.rel_pose_of_vcur[0], self.rel_pose_of_vcur[1],
+                               -self.rel_pose_of_vcur[2])
+        corr_x, corr_y, corr_theta = self.graph.get_transform_to_vertex(
+            self.last_vertex_id, aligned_grid)
+        if corr_x is None:
+            self.log_diag('current_vertex_correction_rejected', reason='no_registration')
+            return False
+        if not np.all(np.isfinite([corr_x, corr_y, corr_theta])):
+            self.log_diag('current_vertex_correction_rejected', reason='nonfinite_registration')
+            return False
+        corrected_pose = apply_pose_shift([corr_x, corr_y, corr_theta], *self.rel_pose_of_vcur)
+        xy_correction = float(np.hypot(corrected_pose[0] - self.rel_pose_of_vcur[0],
+                                       corrected_pose[1] - self.rel_pose_of_vcur[1]))
+        yaw_correction = abs(normalize(corrected_pose[2] - self.rel_pose_of_vcur[2]))
+        if (xy_correction > self.metric_relocalization_max_correction or
+                yaw_correction > self.metric_relocalization_max_yaw):
+            self.log_diag('current_vertex_correction_rejected', reason='correction_gate',
+                          xy_correction=xy_correction,
+                          yaw_correction_deg=np.rad2deg(yaw_correction))
+            return False
+        if not self.raw3d_nonregression_accept(
+                self.last_vertex_id, self.rel_pose_of_vcur, corrected_pose,
+                'correct_current_vertex_pose'):
+            return False
+        self.apply_metric_pose_correction([corr_x, corr_y, corr_theta])
+        self.last_successful_match_time = self.current_stamp
+        self.log_diag('current_vertex_correction_accepted', xy_correction=xy_correction,
+                      yaw_correction_deg=np.rad2deg(yaw_correction))
+        return True
+
+    def track_spatial_candidate(self):
+        """Try bounded scan matches against nearby, disconnected saved vertices."""
+        if (not self.metric_spatial_tracking or self.mode != 'localization' or
+                not self.metric_consistent_tracking or self.last_vertex is None or
+                self.rel_pose_of_vcur is None or self.cur_grid is None):
+            return False
+        if (self.last_spatial_tracking_stamp is not None and
+                self.current_stamp - self.last_spatial_tracking_stamp <
+                self.spatial_tracking_interval_sec):
+            return False
+        self.last_spatial_tracking_stamp = self.current_stamp
+        predicted_global = self.get_estimated_pose()
+        if predicted_global is None:
+            return False
+        candidates = rank_spatial_candidates(
+            self.graph.vertices, predicted_global, self.last_vertex_id,
+            radius_m=self.spatial_tracking_radius_m,
+            top_k=self.spatial_tracking_top_k,
+            hysteresis_m=self.spatial_tracking_hysteresis_m)
+        if not candidates:
+            return False
+
+        self.fill_semantic(self.cur_grid, self.cur_cloud)
+        accepted = []
+        for vertex_id, predicted_rel, distance in candidates:
+            candidate_grid = self.graph.get_vertex(vertex_id)['grid']
+            predicted_robot_to_vertex = self.graph.inverse_transform(*predicted_rel)
+            predicted_iou = self.cur_grid.get_iou(
+                candidate_grid, *predicted_robot_to_vertex, save=False)
+            aligned_grid = self.cur_grid.copy()
+            # T_vertex_robot maps the scan into the candidate vertex frame.
+            aligned_grid.transform(predicted_rel[0], predicted_rel[1], -predicted_rel[2])
+            correction = self.graph.get_transform_to_vertex(vertex_id, aligned_grid)
+            if correction[0] is None or not np.all(np.isfinite(correction)):
+                self.log_diag('spatial_tracking_rejected', candidate=vertex_id,
+                              reason=('no_registration' if correction[0] is None
+                                      else 'nonfinite_registration'), distance=distance)
+                continue
+            registration = registration_decision(
+                predicted_rel, correction, predicted_iou,
+                lambda robot_to_vertex: self.cur_grid.get_iou(
+                    candidate_grid, *robot_to_vertex, save=False),
+                min_iou=self.spatial_tracking_min_iou,
+                iou_regression_tolerance=self.spatial_tracking_iou_tolerance,
+                max_translation_m=self.spatial_tracking_max_correction,
+                max_yaw_rad=self.metric_relocalization_max_yaw)
+            if registration is None:
+                self.log_diag('spatial_tracking_rejected', candidate=vertex_id,
+                              reason='registration_gate', predicted_iou=predicted_iou,
+                              distance=distance)
+                continue
+            corrected_rel, corrected_iou = registration
+            candidate_global = bounded_global_transition(
+                predicted_global,
+                self.graph.get_vertex(vertex_id)['pose_for_visualization'], corrected_rel,
+                max_translation_m=self.spatial_tracking_max_correction,
+                max_yaw_rad=self.metric_relocalization_max_yaw)
+            if candidate_global is None:
+                self.log_diag('spatial_tracking_rejected', candidate=vertex_id,
+                              reason='global_continuity_gate',
+                              distance=distance)
+                continue
+            if not self.raw3d_nonregression_accept(
+                    vertex_id, predicted_rel, corrected_rel, 'track_spatial_candidate'):
+                continue
+            accepted.append((corrected_iou, distance, vertex_id, corrected_rel,
+                             candidate_global))
+
+        if not accepted:
+            return False
+        # Prefer the strongest scan overlap, then the nearer map vertex.
+        accepted.sort(key=lambda row: (-row[0], row[1], row[2]))
+        corrected_iou, distance, vertex_id, corrected_rel, candidate_global = accepted[0]
+        old_vertex_id = self.last_vertex_id
+        old_to_new = self.graph.global_relative_pose(old_vertex_id, vertex_id)
+        self.last_vertex_id = vertex_id
+        self.last_vertex = self.graph.get_vertex(vertex_id)
+        self.rel_pose_of_vcur = corrected_rel
+        if self.rel_pose_vcur_to_loc is not None:
+            self.rel_pose_vcur_to_loc = apply_pose_shift(
+                self.graph.inverse_transform(*old_to_new), *self.rel_pose_vcur_to_loc)
+        # Match the existing edge transition history boundary in the new vertex frame.
+        self.rel_poses_stamped = [[self.current_stamp] + self.rel_pose_of_vcur]
+        self.need_to_change_vcur = False
+        self.matched = True
+        self.last_successful_match_time = self.current_stamp
+        self.log_diag('spatial_tracking_accepted', candidate=vertex_id,
+                      corrected_iou=corrected_iou, distance=distance,
+                      global_pose=tuple(round(float(v), 4) for v in candidate_global))
+        return True
+
     def reattach_by_edge(self, require_match=True):
         candidates = []
         # print('Vcur:', self.last_vertex_id)
-        for vertex_id, pose_to_vertex in self.graph.adj_lists[self.last_vertex_id]:
+        for vertex_id, stored_pose_to_vertex in self.graph.adj_lists[self.last_vertex_id]:
+            pose_to_vertex = self.graph.edge_pose_for_tracking(
+                self.last_vertex_id, vertex_id, stored_pose_to_vertex)
+            if pose_to_vertex is None:
+                self.log_diag('metric_edge_rejected', candidate=vertex_id)
+                continue
             pose_diff = np.sqrt((pose_to_vertex[0] - self.rel_pose_of_vcur[0]) ** 2 + (pose_to_vertex[1] - self.rel_pose_of_vcur[1]) ** 2)
             candidates.append((pose_diff, vertex_id, pose_to_vertex))
         dist_to_vcur = np.sqrt(self.rel_pose_of_vcur[0] ** 2 + self.rel_pose_of_vcur[1] ** 2)
@@ -404,9 +829,26 @@ class TopoSLAMModel():
                 corr_x_inv, corr_y_inv, corr_theta_inv = self.graph.inverse_transform(corr_x, corr_y, corr_theta)
                 x, y, theta = apply_pose_shift(rel_pose_to_vertex, corr_x_inv, corr_y_inv, corr_theta_inv)
                 print('Scan matching transform:', x, y, theta)
-                diff = np.sqrt((x - rel_pose_to_vertex[0]) ** 2 + (y - rel_pose_to_vertex[1]) ** 2)
+                predicted_in_vertex = self.graph.inverse_transform(*rel_pose_to_vertex)
+                corrected_in_vertex = self.graph.inverse_transform(x, y, theta)
+                if self.metric_consistent_tracking:
+                    diff = float(np.hypot(corrected_in_vertex[0] - predicted_in_vertex[0],
+                                          corrected_in_vertex[1] - predicted_in_vertex[1]))
+                    correction_yaw = abs(normalize(corrected_in_vertex[2] - predicted_in_vertex[2]))
+                else:
+                    diff = np.sqrt((x - rel_pose_to_vertex[0]) ** 2 + (y - rel_pose_to_vertex[1]) ** 2)
+                    correction_yaw = abs(normalize(theta - rel_pose_to_vertex[2]))
                 print('Diff:', diff)
-                if diff < self.local_jump_threshold or not self.matched:
+                translation_ok = diff < self.local_jump_threshold
+                if self.metric_consistent_tracking:
+                    translation_ok = diff <= self.metric_relocalization_max_correction
+                yaw_ok = (not self.metric_consistent_tracking or
+                          correction_yaw <= self.metric_relocalization_max_yaw)
+                if (translation_ok and yaw_ok) or (not self.metric_consistent_tracking and not self.matched):
+                    if not self.raw3d_nonregression_accept(
+                            vertex_id, predicted_in_vertex, corrected_in_vertex,
+                            'reattach_by_edge'):
+                        continue
                     print('\n\n\n Change to vertex {} by edge \n\n\n'.format(vertex_id))
                     self.last_successful_match_time = self.current_stamp
                     changed = True
@@ -417,12 +859,14 @@ class TopoSLAMModel():
                     break
                 else:
                     print('Big jump! Ignore this match')
-                    self.log_diag('edge_match_rejected', jump=diff, threshold=self.local_jump_threshold,
-                                  nearest_vertex=vertex_id)
+                    threshold = (self.metric_relocalization_max_correction
+                                 if self.metric_consistent_tracking else self.local_jump_threshold)
+                    self.log_diag('edge_match_rejected', jump=diff, threshold=threshold,
+                                  yaw_jump_deg=np.rad2deg(correction_yaw), nearest_vertex=vertex_id)
             else:
                 print('Failed to match current cloud to vertex {}!'.format(vertex_id))
 
-        if not changed and not require_match:
+        if not changed and not require_match and not self.metric_consistent_tracking:
             # Forced jump: use the nearest eligible neighbour.
             pose_diff, vertex_id, pose_on_edge = candidates[0]
             rel_pose_to_vertex = get_rel_pose(*self.rel_pose_of_vcur, *pose_on_edge)
@@ -458,13 +902,26 @@ class TopoSLAMModel():
             print((self.rel_poses_stamped[0][0] - localized_stamp))
             return False
         found_proper_vertex = False
-        self.rel_pose_vcur_to_loc, _ = self.get_rel_pose_from_stamp(localized_stamp)
+        raw3d_defer_localization_state = (
+            self.raw3d_gate.enabled and self.mode == 'localization' and
+            self.metric_consistent_tracking)
+        if raw3d_defer_localization_state:
+            rel_pose_vcur_to_loc, _ = self.get_rel_pose_from_stamp(localized_stamp)
+        else:
+            self.rel_pose_vcur_to_loc, _ = self.get_rel_pose_from_stamp(localized_stamp)
+            rel_pose_vcur_to_loc = self.rel_pose_vcur_to_loc
         # First try to pass the nearest edge
         for i, v in enumerate(vertex_ids):
             # if v == self.last_vertex_id:
             #     continue
-            pred_rel_pose_vcur_to_v = apply_pose_shift(self.rel_pose_vcur_to_loc, *self.graph.inverse_transform(*rel_poses[i]))
-            rel_pose_robot_to_loc = get_rel_pose(*self.get_rel_pose_since_localization(), *rel_poses[i])
+            pred_rel_pose_vcur_to_v = apply_pose_shift(rel_pose_vcur_to_loc, *self.graph.inverse_transform(*rel_poses[i]))
+            motion_since_localization = self.get_rel_pose_from_stamp(localized_stamp)[1]
+            candidate_rel_pose = apply_pose_shift(rel_poses[i], *motion_since_localization)
+            if self.metric_consistent_tracking:
+                # get_iou expects T_Rv, while the matcher reports T_vR.
+                rel_pose_robot_to_loc = self.graph.inverse_transform(*candidate_rel_pose)
+            else:
+                rel_pose_robot_to_loc = get_rel_pose(*self.get_rel_pose_since_localization(), *rel_poses[i])
             print('Rel pose robot to loc:', rel_pose_robot_to_loc)
             iou = self.cur_grid.get_iou(self.graph.get_vertex(v)['grid'], *rel_pose_robot_to_loc, save=False)
             vx, vy, vtheta = self.graph.get_vertex(v)['pose_for_visualization']
@@ -475,7 +932,8 @@ class TopoSLAMModel():
             max_dst = self.drift_coef * (self.current_stamp - self.last_successful_match_time) + 10
             max_dtheta = self.drift_coef_theta * (self.current_stamp - self.last_successful_match_time) + 0.3
             abs_dtheta = abs(normalize(dtheta))
-            if dst > max_dst or abs_dtheta > max_dtheta:
+            if (not self.metric_consistent_tracking and
+                    (dst > max_dst or abs_dtheta > max_dtheta)):
                 reason = 'distance' if dst > max_dst else 'theta'
                 print('Vertex {} is too far to match (reason={}, dst={:.2f}/{:.2f}, dtheta={:.3f}/{:.3f})'.format(
                     v, reason, dst, max_dst, abs_dtheta, max_dtheta))
@@ -486,7 +944,42 @@ class TopoSLAMModel():
             print('IoU between current state and ({}, {}) is {}'.format(vx, vy, iou))
             print('IoU threshold is {}'.format(iou_threshold))
             print('Need to change vcur:', self.need_to_change_vcur)
-            if iou > iou_threshold or self.need_to_change_vcur:
+            if self.metric_consistent_tracking:
+                # Localizer's relative pose is T_vR at localized_stamp; compose
+                # the SIWO motion to this scan before comparing map-frame poses.
+                candidate_global_pose = apply_pose_shift(
+                    self.graph.get_vertex(v)['pose_for_visualization'], *candidate_rel_pose)
+                predicted_global_pose = self.get_estimated_pose()
+                innovation = get_rel_pose(*predicted_global_pose, *candidate_global_pose)
+                global_xy_correction = float(np.hypot(innovation[0], innovation[1]))
+                global_yaw_correction = abs(normalize(innovation[2]))
+                required_iou = max(self.iou_threshold, float(iou_threshold or 0.0))
+                correction_ok = (
+                    global_xy_correction <= self.metric_relocalization_max_correction and
+                    global_yaw_correction <= self.metric_relocalization_max_yaw)
+                accept_candidate = iou > required_iou and correction_ok
+                if not accept_candidate:
+                    self.log_diag('metric_relocalization_rejected', candidate=v, iou=iou,
+                                  required_iou=required_iou,
+                                  xy_correction=global_xy_correction,
+                                  yaw_correction_deg=np.rad2deg(global_yaw_correction))
+            else:
+                accept_candidate = iou > iou_threshold or self.need_to_change_vcur
+            if (accept_candidate and self.raw3d_gate.enabled and
+                    self.mode == 'localization'):
+                predicted_global_pose = self.get_estimated_pose()
+                if predicted_global_pose is None:
+                    accept_candidate = False
+                    self.log_diag('raw3d_nonregression', path='reattach_by_localization',
+                                  reference_vertex=v, accepted=False, reason='missing_predicted_pose')
+                else:
+                    predicted_rel_pose = get_rel_pose(
+                        *self.graph.get_vertex(v)['pose_for_visualization'],
+                        *predicted_global_pose)
+                    accept_candidate = self.raw3d_nonregression_accept(
+                        v, predicted_rel_pose, candidate_rel_pose,
+                        'reattach_by_localization')
+            if accept_candidate:
                 self.last_successful_match_time = localized_stamp
                 found_proper_vertex = True
                 self.matched = True
@@ -502,7 +995,9 @@ class TopoSLAMModel():
                 pred_rel_pose = apply_pose_shift(rel_poses[i], *rel_pose_after_localization)
                 self.rel_pose_cnt += 1
                 self.rel_pose_of_vcur = pred_rel_pose
-                self.rel_pose_vcur_to_loc = apply_pose_shift(self.graph.inverse_transform(*pred_rel_pose_vcur_to_v), *self.rel_pose_vcur_to_loc)
+                self.rel_pose_vcur_to_loc = apply_pose_shift(
+                    self.graph.inverse_transform(*pred_rel_pose_vcur_to_v),
+                    rel_pose_vcur_to_loc)
                 self.rel_poses_stamped = [[self.current_stamp] + self.rel_pose_of_vcur]
                 #self.localization_time = 0
                 return True
@@ -562,7 +1057,10 @@ class TopoSLAMModel():
                 self.last_vertex_id = vertex_ids[0]
                 self.need_to_change_vcur = False
                 self.last_vertex = self.graph.get_vertex(vertex_ids[0])
-                self.rel_pose_of_vcur = self.graph.inverse_transform(*rel_poses[0])
+                # The registration pipeline transforms ref=current into
+                # cand=vertex; get_tf_matrix_xy therefore returns T_vR.
+                self.rel_pose_of_vcur = (list(rel_poses[0]) if self.metric_consistent_tracking
+                                         else self.graph.inverse_transform(*rel_poses[0]))
                 print('Rel pose of vcur is set to', self.rel_pose_of_vcur)
                 self.rel_pose_vcur_to_loc = self.rel_pose_of_vcur
                 self.current_stamp = self.localizer.localized_stamp
@@ -633,6 +1131,10 @@ class TopoSLAMModel():
         self.rel_poses_stamped.append([self.current_stamp] + self.rel_pose_of_vcur)
 
     def update(self, global_pose_for_visualization, cur_odom_pose, img_front, img_back, cur_cloud, cur_curbs):
+        if self.metric_registration3d_enabled and self.mode == 'localization':
+            return self._update_metric_registration3d(
+                global_pose_for_visualization, cur_odom_pose, img_front,
+                img_back, cur_cloud, cur_curbs)
         # print('Update from stamp:', self.current_stamp)
         start_time = time.time()
         if self.odom_pose is None:
@@ -697,6 +1199,12 @@ class TopoSLAMModel():
             print('No point cloud received!')
             return
         changed = self.reattach_by_edge(require_match=True)
+        if (self.metric_consistent_tracking and self.synchronous_current_vertex_correction and
+                self.mode == 'localization'):
+            self.correct_current_vertex_pose()
+        if self.metric_spatial_tracking and self.mode == 'localization':
+            self.track_spatial_candidate()
+        self.maybe_rebase_reference()
         #last_x, last_y, _ = self.last_vertex['pose_for_visualization']
         inside_vcur = self.is_inside_vcur()
         print('Rel pose of vcur:', self.rel_pose_of_vcur)

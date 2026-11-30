@@ -403,14 +403,14 @@ class ResultsPublisher:
 
     def publish_rel_pose(self, rel_pose_of_vcur):
         rel_pose_msg = PoseStamped()
-        rel_pose_msg.header.stamp = rospy.Time.now()
-        rel_pose_msg.header.frame_id = 'last_vertex'
+        rel_pose_msg.header.stamp = self.current_stamp
+        rel_pose_msg.header.frame_id = 'vcur'
         rel_x, rel_y, rel_theta = rel_pose_of_vcur
         rel_pose_msg.pose.position.x = rel_x
         rel_pose_msg.pose.position.y = rel_y
         rel_pose_msg.pose.position.z = 0
         orientation = Quaternion()
-        orientation.w, orientation.x, orientation.y, orientation.z = tf.transformations.quaternion_from_euler(0, 0, rel_theta)
+        orientation.x, orientation.y, orientation.z, orientation.w = tf.transformations.quaternion_from_euler(0, 0, rel_theta)
         rel_pose_msg.pose.orientation = orientation
         self.rel_pose_of_vcur_publisher.publish(rel_pose_msg)
         self.tfbr.sendTransform((rel_x, rel_y, 0), 
@@ -587,6 +587,10 @@ class PRISMTopomapNode():
         self.rel_pose_correction_frequency = topomap_config['rel_pose_correction_frequency']
 
     def localize(self, event=None):
+        if self.toposlam_model.metric_registration3d_enabled:
+            # Full 3D tracking is updated synchronously with each sensor scan.
+            # Do not let the legacy timer mutate its seeded map pose.
+            return
         self.results_publisher.freeze()
         self.toposlam_model.localizer.localize()
         localized_state = self.toposlam_model.localizer.get_localized_state()

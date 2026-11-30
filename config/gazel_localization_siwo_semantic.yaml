@@ -29,6 +29,22 @@ topomap:
   drift_coef_theta: 0.03
   localization_frequency: 2.0
   rel_pose_correction_frequency: 0.5
+  # Opt-in guard for graph edges and SIWO-driven map-frame pose tracking.
+  metric_consistent_tracking: false
+  metric_edge_max_residual_m: 2.0
+  metric_edge_max_yaw_deg: 10.0
+  metric_edge_max_global_distance_factor: 2.0
+  metric_relocalization_max_correction_m: 2.0
+  metric_relocalization_max_yaw_deg: 5.0
+  synchronous_current_vertex_correction: false
+  current_vertex_correction_interval_sec: 0.5
+  metric_spatial_tracking: true
+  spatial_tracking_interval_sec: 0.5
+  spatial_tracking_radius_m: 25.0
+  spatial_tracking_top_k: 3
+  spatial_tracking_hysteresis_m: 2.0
+  spatial_tracking_min_iou: 0.3
+  spatial_tracking_iou_tolerance: 0.02
 place_recognition:
   model: minkloc3d
   pointcloud_quantization_size: 0.5
